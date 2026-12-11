@@ -37,16 +37,18 @@ import (
 var _ adapter.ConnectionManager = (*ConnectionManager)(nil)
 
 type ConnectionManager struct {
-	logger         logger.ContextLogger
-	urlTestHistory *urltest.HistoryStorage
-	access         sync.Mutex
-	connections    list.List[io.Closer]
+	logger           logger.ContextLogger
+	urlTestHistory   *urltest.HistoryStorage
+	halfCloseTimeout time.Duration
+	access           sync.Mutex
+	connections      list.List[io.Closer]
 }
 
 func NewConnectionManager(ctx context.Context, logger logger.ContextLogger) *ConnectionManager {
 	return &ConnectionManager{
-		logger:         logger,
-		urlTestHistory: service.PtrFromContext[urltest.HistoryStorage](ctx),
+		logger:           logger,
+		urlTestHistory:   service.PtrFromContext[urltest.HistoryStorage](ctx),
+		halfCloseTimeout: C.TCPHalfCloseTimeout,
 	}
 }
 
@@ -171,6 +173,8 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
 		}
 		remoteConn = spoofConn
 	}
+	halfClose := &halfCloseMonitor{timeout: m.halfCloseTimeout}
+	remoteConn = bufio.NewCounterConn(remoteConn, []N.CountFunc{halfClose.count}, []N.CountFunc{halfClose.count})
 	var done atomic.Bool
 	if closed, _ := m.kickWriteHandshake(ctx, remoteConn, conn, false, true, &done, onClose); closed {
 		return
@@ -181,11 +185,62 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
 		return
 	}
 	if sourceEOF {
-		go m.finishConnectionCopy(ctx, conn, remoteConn, nil, false, &done, onClose)
+		go m.finishConnectionCopy(ctx, conn, remoteConn, nil, false, &done, halfClose, onClose)
 	} else {
-		go m.connectionCopy(ctx, conn, remoteConn, false, &done, onClose)
+		go m.connectionCopy(ctx, conn, remoteConn, false, &done, halfClose, onClose)
 	}
-	go m.connectionCopy(ctx, remoteConn, conn, true, &done, onClose)
+	go m.connectionCopy(ctx, remoteConn, conn, true, &done, halfClose, onClose)
+}
+
+// halfCloseMonitor closes a half-closed connection once the remaining
+// direction has been idle for timeout. Without it, a peer that never sends
+// its own FIN keeps both connections open forever: the socket is still held,
+// so tcp_fin_timeout does not apply, and keepalive is answered by the peer.
+type halfCloseMonitor struct {
+	timeout time.Duration
+	moved   atomic.Int64
+	access  sync.Mutex
+	timer   *time.Timer
+	seen    int64
+	stopped bool
+}
+
+func (h *halfCloseMonitor) count(n int64) {
+	h.moved.Add(n)
+}
+
+func (h *halfCloseMonitor) start(closeFunc func()) {
+	h.access.Lock()
+	defer h.access.Unlock()
+	if h.stopped || h.timer != nil || h.timeout <= 0 {
+		return
+	}
+	h.seen = h.moved.Load()
+	h.timer = time.AfterFunc(h.timeout, func() {
+		h.access.Lock()
+		if h.stopped {
+			h.access.Unlock()
+			return
+		}
+		if moved := h.moved.Load(); moved != h.seen {
+			h.seen = moved
+			h.timer.Reset(h.timeout)
+			h.access.Unlock()
+			return
+		}
+		h.stopped = true
+		h.access.Unlock()
+		closeFunc()
+	})
+}
+
+func (h *halfCloseMonitor) stop() {
+	h.access.Lock()
+	defer h.access.Unlock()
+	h.stopped = true
+	if h.timer != nil {
+		h.timer.Stop()
+	}
 }
 
 func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dialer, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
@@ -321,12 +376,12 @@ func (m *ConnectionManager) deleteURLTestHistory(chain []adapter.Outbound, err e
 	}
 }
 
-func (m *ConnectionManager) connectionCopy(ctx context.Context, source net.Conn, destination net.Conn, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) {
+func (m *ConnectionManager) connectionCopy(ctx context.Context, source net.Conn, destination net.Conn, direction bool, done *atomic.Bool, halfClose *halfCloseMonitor, onClose N.CloseHandlerFunc) {
 	_, err := bufio.CopyWithIncreateBuffer(destination, source, bufio.DefaultIncreaseBufferAfter, bufio.DefaultBatchSize)
-	m.finishConnectionCopy(ctx, source, destination, err, direction, done, onClose)
+	m.finishConnectionCopy(ctx, source, destination, err, direction, done, halfClose, onClose)
 }
 
-func (m *ConnectionManager) finishConnectionCopy(ctx context.Context, source net.Conn, destination net.Conn, err error, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) {
+func (m *ConnectionManager) finishConnectionCopy(ctx context.Context, source net.Conn, destination net.Conn, err error, direction bool, done *atomic.Bool, halfClose *halfCloseMonitor, onClose N.CloseHandlerFunc) {
 	if err != nil {
 		common.Close(source, destination)
 	} else {
@@ -342,10 +397,16 @@ func (m *ConnectionManager) finishConnectionCopy(ctx context.Context, source net
 		}
 	}
 	if done.Swap(true) {
+		halfClose.stop()
 		if onClose != nil {
 			onClose(err)
 		}
 		common.Close(source, destination)
+	} else if err == nil {
+		halfClose.start(func() {
+			m.logger.DebugContext(ctx, "connection half-close timeout")
+			common.Close(source, destination)
+		})
 	}
 	if !direction {
 		if err == nil {
